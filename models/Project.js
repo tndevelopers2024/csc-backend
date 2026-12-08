@@ -100,6 +100,10 @@ const projectSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  freeHoursDeducted: {
+    type: Boolean,
+    default: false
+  },
   billableHours: {
     type: Number,
     default: 0
@@ -108,6 +112,11 @@ const projectSchema = new mongoose.Schema({
     type: String,
     enum: ['Pending Quote', 'Quote Ready', 'Approved', 'In Progress', 'QA Review', 'Delivered', 'Under Review', 'Completed', 'Cancelled', 'Requested', 'Quoted', 'Rejected', 'Revision Requested', 'Ongoing', 'Reported'],
     default: 'Pending Quote'
+  },
+  rejectedBy: {
+    type: String,
+    enum: ['admin', 'customer', null],
+    default: null
   },
   revisionRequest: {
     reason: {

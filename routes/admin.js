@@ -162,6 +162,7 @@ router.put('/projects/:id', upload.fields([{ name: 'quotationFile', maxCount: 1 
 
       project.status = status;
       project.statusHistory.push({ status });
+      project.rejectedBy = status === 'Rejected' ? 'admin' : null;
       statusChanged = true;
     }
     if (estimatedHours !== undefined) project.estimatedHours = Number(estimatedHours);
@@ -189,18 +190,21 @@ router.put('/projects/:id', upload.fields([{ name: 'quotationFile', maxCount: 1 
       quoteUploaded = true;
     }
     
-    const updatedProject = await project.save();
-
-    // Fetch user once to update hours and check preferences
+    // Fetch user once to update hours (when restoring after PO rejection) and check preferences
     const projUser = await User.findById(project.userId);
+    let userBalanceUpdated = false;
 
-    // Deduct free hours from user if applied and this is the quote submission
-    if (freeHoursApplied && Number(freeHoursApplied) > 0) {
+    // If admin rejects an already-approved PO, restore previously deducted CAD hours
+    if (statusChanged && status === 'Rejected' && oldStatus === 'Approved' && project.freeHoursDeducted && project.freeHoursApplied > 0) {
       if (projUser) {
-        projUser.freeHoursRemaining = Math.max(0, projUser.freeHoursRemaining - Number(freeHoursApplied));
+        projUser.freeHoursRemaining = Math.round(((projUser.freeHoursRemaining || 0) + project.freeHoursApplied) * 100) / 100;
         await projUser.save();
+        project.freeHoursDeducted = false;
+        userBalanceUpdated = true;
       }
     }
+
+    const updatedProject = await project.save();
 
     // Create Notification
     if (quoteUploaded) {
@@ -228,7 +232,11 @@ router.put('/projects/:id', upload.fields([{ name: 'quotationFile', maxCount: 1 
     if (req.io) {
       req.io.to('admin').emit('projectUpdated', updatedProject);
       req.io.to(updatedProject.userId.toString()).emit('projectUpdated', updatedProject);
-      
+
+      if (userBalanceUpdated && projUser) {
+        req.io.to(projUser._id.toString()).emit('userUpdated', projUser);
+      }
+
       if (quoteUploaded || statusChanged) {
         req.io.to(updatedProject.userId.toString()).emit('newNotification');
       }
@@ -376,6 +384,236 @@ router.delete('/rates/:id', async (req, res) => {
     res.json({ message: 'Rate deleted' });
   } catch (err) {
     res.status(500).json({ message: 'Server error deleting rate' });
+  }
+});
+
+// --- CAD Hour Bank Transfer Purchases ---
+
+// GET /api/admin/hour-purchases
+// List all customer bank transfer requests for buying CAD hours
+router.get('/hour-purchases', async (req, res) => {
+  try {
+    const Payment = require('../models/Payment');
+    const purchases = await Payment.find({
+      purpose: 'buy_hours',
+      gateway: 'bank_transfer'
+    })
+      .populate('userId', 'firstName lastName email mobilePrefix mobile freeHoursRemaining')
+      .sort({ createdAt: -1 });
+
+    res.json(purchases);
+  } catch (err) {
+    console.error('Error fetching hour purchases:', err);
+    res.status(500).json({ message: 'Server error while fetching hour purchases' });
+  }
+});
+
+// PUT /api/admin/hour-purchases/:id
+// Approve (verify & credit hours) or Reject a customer bank transfer for CAD hours
+router.put('/hour-purchases/:id', async (req, res) => {
+  try {
+    const { action, adminNotes } = req.body;
+    if (!['approve', 'reject'].includes(action)) {
+      return res.status(400).json({ message: "Invalid action. Must be 'approve' or 'reject'." });
+    }
+
+    const Payment = require('../models/Payment');
+    const Notification = require('../models/Notification');
+
+    const payment = await Payment.findById(req.params.id);
+    if (!payment) {
+      return res.status(404).json({ message: 'Hour purchase request not found' });
+    }
+
+    if (payment.status !== 'pending') {
+      return res.status(400).json({ message: `Request has already been processed (${payment.status}).` });
+    }
+
+    const user = await User.findById(payment.userId);
+    if (!user) {
+      return res.status(404).json({ message: 'Associated customer not found' });
+    }
+
+    payment.reviewedAt = new Date();
+    if (adminNotes !== undefined) {
+      payment.adminNotes = adminNotes;
+    }
+
+    if (action === 'approve') {
+      payment.status = 'completed';
+      const addedHours = Number(payment.hours) || 0;
+      user.freeHoursRemaining = Math.round(((user.freeHoursRemaining || 0) + addedHours) * 100) / 100;
+      await user.save();
+      await payment.save();
+
+      await Notification.create({
+        userId: user._id,
+        title: 'CAD Hours Credited',
+        message: `Your bank transfer for ${addedHours} CAD hour(s) ($${payment.amount}.00) has been verified and credited to your account.`,
+        type: 'SYSTEM'
+      });
+
+      if (req.io) {
+        req.io.to(user._id.toString()).emit('userUpdated', user);
+        req.io.to(user._id.toString()).emit('newNotification');
+        req.io.to(user._id.toString()).emit('hoursPurchaseUpdated', payment);
+        req.io.to('admin').emit('hoursPurchaseUpdated', payment);
+      }
+
+      return res.json({
+        success: true,
+        message: `Verified & credited ${addedHours} CAD hour(s) to ${user.firstName} ${user.lastName}.`,
+        payment,
+        user
+      });
+    } else {
+      payment.status = 'rejected';
+      await payment.save();
+
+      await Notification.create({
+        userId: user._id,
+        title: 'CAD Hours Transfer Rejected',
+        message: `Your bank transfer request for ${payment.hours} CAD hour(s) ($${payment.amount}.00) was rejected.${adminNotes ? ` Reason: ${adminNotes}` : ' Please contact support or resubmit valid transfer proof.'}`,
+        type: 'SYSTEM'
+      });
+
+      if (req.io) {
+        req.io.to(user._id.toString()).emit('newNotification');
+        req.io.to(user._id.toString()).emit('hoursPurchaseUpdated', payment);
+        req.io.to('admin').emit('hoursPurchaseUpdated', payment);
+      }
+
+      return res.json({
+        success: true,
+        message: 'Bank transfer request rejected.',
+        payment
+      });
+    }
+  } catch (err) {
+    console.error('Error processing hour purchase:', err);
+    res.status(500).json({ message: 'Server error while processing hour purchase' });
+  }
+});
+
+// --- Project Invoice Bank Transfer Payments ---
+
+// GET /api/admin/invoice-payments
+// List all customer bank transfer requests for project invoices
+router.get('/invoice-payments', async (req, res) => {
+  try {
+    const Payment = require('../models/Payment');
+    const payments = await Payment.find({
+      purpose: 'project_invoice',
+      gateway: 'bank_transfer'
+    })
+      .populate('userId', 'firstName lastName email mobilePrefix mobile')
+      .populate('projectIds', 'title billableHours estimatedHours status couponApplied')
+      .sort({ createdAt: -1 });
+
+    res.json(payments);
+  } catch (err) {
+    console.error('Error fetching invoice payments:', err);
+    res.status(500).json({ message: 'Server error while fetching invoice payments' });
+  }
+});
+
+// PUT /api/admin/invoice-payments/:id
+// Approve (verify & mark project invoices paid) or Reject a customer bank transfer for project invoices
+router.put('/invoice-payments/:id', async (req, res) => {
+  try {
+    const { action, adminNotes } = req.body;
+    if (!['approve', 'reject'].includes(action)) {
+      return res.status(400).json({ message: "Invalid action. Must be 'approve' or 'reject'." });
+    }
+
+    const Payment = require('../models/Payment');
+    const Notification = require('../models/Notification');
+
+    const payment = await Payment.findById(req.params.id);
+    if (!payment) {
+      return res.status(404).json({ message: 'Invoice payment request not found' });
+    }
+
+    if (payment.status !== 'pending') {
+      return res.status(400).json({ message: `Request has already been processed (${payment.status}).` });
+    }
+
+    const user = await User.findById(payment.userId);
+    if (!user) {
+      return res.status(404).json({ message: 'Associated customer not found' });
+    }
+
+    payment.reviewedAt = new Date();
+    if (adminNotes !== undefined) {
+      payment.adminNotes = adminNotes;
+    }
+
+    if (action === 'approve') {
+      payment.status = 'completed';
+      await payment.save();
+
+      const ids = payment.projectIds && payment.projectIds.length > 0
+        ? payment.projectIds
+        : (payment.projectId ? [payment.projectId] : []);
+
+      for (const pid of ids) {
+        const project = await Project.findOne({ _id: pid, userId: user._id });
+        if (project) {
+          project.poFile = undefined;
+          project.billableHours = 0;
+          const savedProject = await project.save();
+
+          if (req.io) {
+            req.io.to('admin').emit('projectUpdated', savedProject);
+            req.io.to(user._id.toString()).emit('projectUpdated', savedProject);
+          }
+        }
+      }
+
+      await Notification.create({
+        userId: user._id,
+        title: 'Invoice Payment Verified',
+        message: `Your bank transfer of $${Number(payment.amount || 0).toFixed(2)} USD has been verified and your invoice is marked as paid.`,
+        type: 'SYSTEM'
+      });
+
+      if (req.io) {
+        req.io.to(user._id.toString()).emit('newNotification');
+        req.io.to(user._id.toString()).emit('invoicePaymentUpdated', payment);
+        req.io.to('admin').emit('invoicePaymentUpdated', payment);
+      }
+
+      return res.json({
+        success: true,
+        message: `Verified & marked invoice payment ($${Number(payment.amount || 0).toFixed(2)}) as paid.`,
+        payment
+      });
+    } else {
+      payment.status = 'rejected';
+      await payment.save();
+
+      await Notification.create({
+        userId: user._id,
+        title: 'Invoice Transfer Rejected',
+        message: `Your bank transfer proof for $${Number(payment.amount || 0).toFixed(2)} USD was rejected.${adminNotes ? ` Reason: ${adminNotes}` : ' Please resubmit a valid transfer receipt.'}`,
+        type: 'SYSTEM'
+      });
+
+      if (req.io) {
+        req.io.to(user._id.toString()).emit('newNotification');
+        req.io.to(user._id.toString()).emit('invoicePaymentUpdated', payment);
+        req.io.to('admin').emit('invoicePaymentUpdated', payment);
+      }
+
+      return res.json({
+        success: true,
+        message: 'Invoice bank transfer request rejected.',
+        payment
+      });
+    }
+  } catch (err) {
+    console.error('Error processing invoice payment:', err);
+    res.status(500).json({ message: 'Server error while processing invoice payment' });
   }
 });
 

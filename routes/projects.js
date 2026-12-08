@@ -5,6 +5,7 @@ const path = require('path');
 const fs = require('fs');
 const auth = require('../middleware/auth');
 const Project = require('../models/Project');
+const User = require('../models/User');
 
 // Multer storage config
 const storage = multer.diskStorage({
@@ -211,6 +212,7 @@ router.put('/:id/status', auth, upload.single('poFile'), async (req, res) => {
     
     project.status = status;
     project.statusHistory.push({ status });
+    project.rejectedBy = status === 'Rejected' ? 'customer' : null;
 
     if (status === 'Revision Requested') {
       const revData = {
@@ -231,6 +233,30 @@ router.put('/:id/status', auth, upload.single('poFile'), async (req, res) => {
         mimetype: req.file.mimetype,
         size: req.file.size
       };
+    } else if (status === 'Approved') {
+      project.poFile = undefined;
+    }
+
+    // Deduct free/remaining CAD hours only when the customer approves the quote
+    let updatedUser = null;
+    if (status === 'Approved' && !project.freeHoursDeducted && (project.freeHoursApplied || 0) > 0) {
+      const projUser = await User.findById(project.userId);
+      if (projUser) {
+        const requestedFree = Number(project.freeHoursApplied) || 0;
+        const available = Number(projUser.freeHoursRemaining) || 0;
+        const actualDeduct = Math.min(requestedFree, available);
+
+        projUser.freeHoursRemaining = Math.max(0, Math.round((available - actualDeduct) * 100) / 100);
+        await projUser.save();
+        updatedUser = projUser;
+
+        if (actualDeduct < requestedFree) {
+          const shortfall = requestedFree - actualDeduct;
+          project.freeHoursApplied = actualDeduct;
+          project.billableHours = (project.billableHours || 0) + shortfall;
+        }
+        project.freeHoursDeducted = true;
+      }
     }
 
     const updatedProject = await project.save();
@@ -238,6 +264,9 @@ router.put('/:id/status', auth, upload.single('poFile'), async (req, res) => {
     if (req.io) {
       req.io.to('admin').emit('projectUpdated', updatedProject);
       req.io.to(updatedProject.userId.toString()).emit('projectUpdated', updatedProject);
+      if (updatedUser) {
+        req.io.to(updatedUser._id.toString()).emit('userUpdated', updatedUser);
+      }
     }
 
     res.json({ message: 'Status updated successfully', project: updatedProject });

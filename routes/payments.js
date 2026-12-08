@@ -1,11 +1,33 @@
 const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
 const Razorpay = require('razorpay');
 const auth = require('../middleware/auth');
 const User = require('../models/User');
 const Project = require('../models/Project');
 const Payment = require('../models/Payment');
+
+const receiptStorage = multer.diskStorage({
+  destination: function (req, file, cb) {
+    const dir = path.join(__dirname, '..', 'uploads');
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    cb(null, dir);
+  },
+  filename: function (req, file, cb) {
+    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+    cb(null, uniqueSuffix + '-' + file.originalname);
+  }
+});
+
+const uploadReceipt = multer({
+  storage: receiptStorage,
+  limits: { fileSize: 10 * 1024 * 1024 }
+});
 
 const getRazorpayInstance = () => {
   return new Razorpay({
@@ -245,6 +267,162 @@ router.post('/paypal/record', auth, async (req, res) => {
   } catch (err) {
     console.error('PayPal record error:', err);
     res.status(500).json({ message: 'Error recording PayPal payment', error: err.message });
+  }
+});
+
+// POST /api/payments/bank-transfer/buy-hours
+// Submit a bank transfer proof to purchase CAD hours (requires admin verification before crediting)
+router.post('/bank-transfer/buy-hours', auth, uploadReceipt.single('receiptFile'), async (req, res) => {
+  try {
+    const hours = Number(req.body.hours);
+    const bankCurrency = req.body.bankCurrency === 'GBP' ? 'GBP' : 'USD';
+
+    if (!hours || hours < 1 || !Number.isFinite(hours)) {
+      return res.status(400).json({ message: 'Please specify a valid number of CAD hours (minimum 1).' });
+    }
+
+    if (!req.file) {
+      return res.status(400).json({ message: 'Transfer proof / receipt document is required.' });
+    }
+
+    const amount = hours * 50;
+
+    const payment = await Payment.create({
+      userId: req.user.userId,
+      gateway: 'bank_transfer',
+      purpose: 'buy_hours',
+      amount,
+      currency: 'USD',
+      bankCurrency,
+      hours,
+      receiptFile: {
+        filename: req.file.filename,
+        originalname: req.file.originalname,
+        path: req.file.path,
+        mimetype: req.file.mimetype,
+        size: req.file.size
+      },
+      status: 'pending'
+    });
+
+    if (req.io) {
+      req.io.to('admin').emit('hoursPurchaseUpdated', payment);
+    }
+
+    res.status(201).json({
+      success: true,
+      message: `Bank transfer proof submitted for ${hours} CAD Hour(s). Hours will be credited once verified by an admin.`,
+      payment
+    });
+  } catch (err) {
+    console.error('Bank transfer buy-hours error:', err);
+    res.status(500).json({ message: 'Error submitting bank transfer proof', error: err.message });
+  }
+});
+
+// GET /api/payments/my-hour-requests
+// Fetch current user's bank transfer requests for buying CAD hours
+router.get('/my-hour-requests', auth, async (req, res) => {
+  try {
+    const requests = await Payment.find({
+      userId: req.user.userId,
+      purpose: 'buy_hours',
+      gateway: 'bank_transfer'
+    }).sort({ createdAt: -1 });
+
+    res.json(requests);
+  } catch (err) {
+    console.error('Error fetching my hour requests:', err);
+    res.status(500).json({ message: 'Error fetching CAD hour purchase requests' });
+  }
+});
+
+// POST /api/payments/bank-transfer/project-invoice
+// Submit a bank transfer proof for one or more project invoices (verified by admin before marking paid)
+router.post('/bank-transfer/project-invoice', auth, uploadReceipt.single('receiptFile'), async (req, res) => {
+  try {
+    let projectIds = req.body.projectIds;
+    if (typeof projectIds === 'string') {
+      try {
+        projectIds = JSON.parse(projectIds);
+      } catch {
+        projectIds = projectIds.split(',').map(s => s.trim()).filter(Boolean);
+      }
+    }
+    if (!Array.isArray(projectIds) || projectIds.length === 0) {
+      return res.status(400).json({ message: 'At least one project ID is required.' });
+    }
+
+    if (!req.file) {
+      return res.status(400).json({ message: 'Transfer proof / receipt document is required.' });
+    }
+
+    const bankCurrency = req.body.bankCurrency === 'GBP' ? 'GBP' : 'USD';
+
+    const projects = await Project.find({
+      _id: { $in: projectIds },
+      userId: req.user.userId
+    });
+
+    if (!projects.length) {
+      return res.status(404).json({ message: 'No matching projects found.' });
+    }
+
+    const totalAmount = projects.reduce((sum, p) => {
+      const orig = (p.billableHours || 0) * 50;
+      const disc = p.couponApplied?.discountAmount || 0;
+      return sum + Math.max(0, orig - disc);
+    }, 0);
+
+    const payment = await Payment.create({
+      userId: req.user.userId,
+      gateway: 'bank_transfer',
+      purpose: 'project_invoice',
+      amount: Math.round(totalAmount * 100) / 100,
+      currency: 'USD',
+      bankCurrency,
+      projectId: projects.length === 1 ? projects[0]._id : null,
+      projectIds: projects.map(p => p._id),
+      receiptFile: {
+        filename: req.file.filename,
+        originalname: req.file.originalname,
+        path: req.file.path,
+        mimetype: req.file.mimetype,
+        size: req.file.size
+      },
+      status: 'pending'
+    });
+
+    if (req.io) {
+      req.io.to('admin').emit('invoicePaymentUpdated', payment);
+      req.io.to(req.user.userId.toString()).emit('invoicePaymentUpdated', payment);
+    }
+
+    res.status(201).json({
+      success: true,
+      message: 'Bank transfer proof submitted! Your invoice will be marked paid once verified by an admin.',
+      payment
+    });
+  } catch (err) {
+    console.error('Bank transfer project-invoice error:', err);
+    res.status(500).json({ message: 'Error submitting invoice bank transfer', error: err.message });
+  }
+});
+
+// GET /api/payments/my-invoice-requests
+// Fetch current user's bank transfer requests for project invoices
+router.get('/my-invoice-requests', auth, async (req, res) => {
+  try {
+    const requests = await Payment.find({
+      userId: req.user.userId,
+      purpose: 'project_invoice',
+      gateway: 'bank_transfer'
+    }).sort({ createdAt: -1 });
+
+    res.json(requests);
+  } catch (err) {
+    console.error('Error fetching my invoice requests:', err);
+    res.status(500).json({ message: 'Error fetching invoice payment requests' });
   }
 });
 

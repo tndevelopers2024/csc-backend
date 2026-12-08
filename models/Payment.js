@@ -8,7 +8,7 @@ const paymentSchema = new mongoose.Schema({
   },
   gateway: {
     type: String,
-    enum: ['razorpay', 'paypal'],
+    enum: ['razorpay', 'paypal', 'bank_transfer'],
     required: true
   },
   purpose: {
@@ -24,8 +24,19 @@ const paymentSchema = new mongoose.Schema({
     type: String,
     default: 'USD'
   },
+  bankCurrency: {
+    type: String,
+    enum: ['USD', 'GBP']
+  },
   hours: {
     type: Number
+  },
+  receiptFile: {
+    filename: String,
+    originalname: String,
+    path: String,
+    mimetype: String,
+    size: Number
   },
   projectId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -43,8 +54,14 @@ const paymentSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['created', 'completed', 'failed'],
+    enum: ['created', 'pending', 'completed', 'rejected', 'failed'],
     default: 'completed'
+  },
+  reviewedAt: {
+    type: Date
+  },
+  adminNotes: {
+    type: String
   },
   meta: {
     type: mongoose.Schema.Types.Mixed
